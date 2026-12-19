@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "settings_menu_title", "value": "Sonicore \u83dc\u5355" },
+    { "name": "settings_apply", "value": "确认" },
+    { "name": "audio_cache_usage", "value": "\u5f53\u524d\u7f13\u5b58\u7528\u91cf\uff1a%s" }
+  ]
+}

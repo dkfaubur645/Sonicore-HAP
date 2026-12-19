@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "settings_menu_title", "value": "Sonicore Menu" },
+    { "name": "settings_apply", "value": "Confirm" },
+    { "name": "audio_cache_usage", "value": "Current cache usage: %s" }
+  ]
+}

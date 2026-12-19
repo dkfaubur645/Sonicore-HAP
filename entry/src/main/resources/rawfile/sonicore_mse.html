@@ -1,0 +1,113 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; media-src blob:; base-uri 'none'; form-action 'none'">
+<audio preload="auto"></audio>
+<script>
+const audio = document.querySelector('audio');
+let active;
+
+function resetPlayer(id) {
+  if (!active || active.id !== id) return;
+  const url = active.url;
+  active = undefined;
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  URL.revokeObjectURL(url);
+}
+
+function begin(id, lossless, resume, playing, duration) {
+  if (active) resetPlayer(active.id);
+  const types = lossless ? ['audio/mp4; codecs="fLaC"', 'audio/mp4; codecs="flac"'] :
+    ['audio/mp4; codecs="mp4a.40.2"'];
+  const type = window.MediaSource && types.find(t => MediaSource.isTypeSupported(t));
+  if (!type) return false;
+  const media = new MediaSource();
+  const s = { id, media, url: URL.createObjectURL(media), resume, playing, duration, ready: false,
+    failed: false, ended: false, didPlay: false };
+  active = s;
+  media.addEventListener('sourceopen', () => {
+    if (active !== s || s.buffer) return;
+    try {
+      s.buffer = media.addSourceBuffer(type);
+      media.duration = duration;
+      s.buffer.addEventListener('error', () => { s.failed = true; });
+    } catch (_) { s.failed = true; }
+  });
+  audio.src = s.url;
+  return true;
+}
+
+function append(id, encoded) {
+  const s = active;
+  if (!s || s.id !== id || !s.buffer || s.buffer.updating || s.failed) return false;
+  try {
+    const data = atob(encoded);
+    const bytes = new Uint8Array(data.length);
+    for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i);
+    s.buffer.appendBuffer(bytes);
+    return true;
+  } catch (_) { return false; }
+}
+
+function finish(id) {
+  const s = active;
+  if (!s || s.id !== id || s.media.readyState !== 'open' || s.buffer.updating) return false;
+  s.media.endOfStream();
+  s.ended = true;
+  return true;
+}
+
+function trimBehind(id) {
+  const s = active;
+  if (!s || s.id !== id || !s.ready || s.buffer.updating) return;
+  const cutoff = audio.currentTime - 60;
+  const ranges = s.buffer.buffered;
+  if (ranges.length && cutoff > ranges.start(0) + 20) s.buffer.remove(0, cutoff);
+}
+
+function bufferedAhead(ranges, time) {
+  for (let i = 0; ranges && i < ranges.length; i++) {
+    if (time >= ranges.start(i) - 0.04 && time < ranges.end(i)) return ranges.end(i) - time;
+  }
+  return 0;
+}
+
+function play(id, playing) {
+  const s = active;
+  if (!s || s.id !== id) return;
+  s.playing = playing;
+  if (!s.ready) return;
+  if (playing) audio.play().catch(e => { if (e.name !== 'AbortError') s.failed = true; });
+  else audio.pause();
+}
+
+function seek(id, time) {
+  if (!active || active.id !== id || !active.ready) return;
+  audio.currentTime = time;
+}
+
+audio.addEventListener('playing', () => { if (active) active.didPlay = true; });
+
+function mseStatus(id) {
+  const s = active;
+  if (!s || s.id !== id || s.failed || audio.error) return 'error';
+  const ranges = s.buffer && s.buffer.buffered;
+  const ahead = bufferedAhead(ranges, s.resume);
+  if (!s.ready && ahead > 0 && audio.readyState >= 1 && (ahead >= 4.96 || s.ended)) {
+    if (s.resume) audio.currentTime = s.resume;
+    s.ready = true;
+    if (s.playing) play(id, true);
+  }
+  if (!s.ready && s.ended && !ahead) return 'error';
+  const status = [s.buffer && !s.buffer.updating ? 1 : 0, s.ready ? 1 : 0,
+    audio.ended ? 3 : audio.paused ? 0 : audio.seeking || audio.readyState < 3 || !s.didPlay ? 2 : 1,
+    Math.round(audio.currentTime * 1000)];
+  if (ranges) {
+    for (let i = 0; i < ranges.length; i++) {
+      status.push(ranges.start(i) * 1000, ranges.end(i) * 1000);
+    }
+  }
+  return status.join(',');
+}
+</script>

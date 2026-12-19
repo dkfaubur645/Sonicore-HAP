@@ -1,0 +1,12 @@
+{
+  "string": [
+    {"name":"server_manage_title","value":"Server accounts"},
+    {"name":"server_manage_login_user","value":"Saved accounts"},
+    {"name":"server_manage_current","value":"Current account"},
+    {"name":"server_manage_switch","value":"Switch to this account"},
+    {"name":"server_manage_no_user","value":"No login user added"},
+    {"name":"server_manage_add_user","value":"Add login user"},
+    {"name":"server_manage_remove_user","value":"Sign out and remove user"},
+    {"name":"server_manage_save_error","value":"Signed out, but could not save the removal of the login user."}
+  ]
+}

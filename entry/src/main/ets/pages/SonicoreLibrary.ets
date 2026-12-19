@@ -1,31 +1,49 @@
-import { SonicoreClient, SonicoreSession, SonicoreTrack, SonicoreTrackPage } from '../server/SonicoreClient';
+import { SonicoreClient, SonicoreSession, SonicoreTrack, SonicoreTrackAlbum, SonicoreTrackPage } from '../server/SonicoreClient';
 import { withSonicoreSession } from '../server/SonicoreSessions';
 import { SonicoreCatalogSearch, SonicoreCollection, SonicoreCollectionPage } from '../server/SonicoreClient';
 import { SonicoreArtwork, SonicoreTrackList } from './SonicoreTrackList';
+import { SonicoreMusicDetail, SonicoreMusicDetailParams } from './SonicoreMusicDetail';
 import { sonicoreString } from '../SonicoreStrings';
+import { SonicoreListSpinner } from './SonicoreListSpinner';
+
+const LIBRARY_PAGE_SIZE: number = 20;
 
 @Component
 export struct SonicoreLibrary {
   @Prop serverAddress: string = '';
+  @Prop scrollTail: number = 0;
   onPlay: (tracks: SonicoreTrack[], trackId: string) => void = () => {};
-  onQueue: (track: SonicoreTrack) => boolean = () => false;
+  onQueue: (tracks: SonicoreTrack[]) => Promise<number> = async () => 0;
+  onOpenSettings: () => void = () => {};
+  registerBackHandler: (handler: () => boolean) => void = () => {};
+  private rootSelectionBack: (() => boolean) | undefined;
+  private detailSelectionBack: (() => boolean) | undefined;
   @State private tracks: SonicoreTrack[] = [];
   @State private searchText: string = '';
+  @State private searchRowHeight: number = 32;
   @State private appliedSearch: string = '';
   @State private currentPage: number = 1;
   @State private total: number = 0;
   @State private busy: boolean = false;
+  @State private refreshing: boolean = false;
   @State private message: string = '';
   @State private tab: string = 'tracks';
   @State private collections: SonicoreCollection[] = [];
-  @State private selected?: SonicoreCollection = undefined;
+  @State private detailOpen: boolean = false;
   @State private albumTable: boolean = false;
   @State private artistTable: boolean = false;
+  @State private trackTable: boolean = false;
   private revision: number = 0;
   private searchTimer: number = -1;
+  private contentScroller: Scroller = new Scroller();
+  private detailStack: NavPathStack = new NavPathStack();
 
-  aboutToAppear(): void { this.load(1, ''); }
+  aboutToAppear(): void {
+    this.registerBackHandler((): boolean => this.handleContentBack());
+    this.load(1, '');
+  }
   aboutToDisappear(): void {
+    this.registerBackHandler((): boolean => false);
     this.cancelSearch();
     this.revision++;
   }
@@ -39,29 +57,37 @@ export struct SonicoreLibrary {
 
   private scheduleSearch(text: string): void {
     this.searchText = text;
+    this.popDetail();
     this.cancelSearch();
     this.revision++;
+    this.refreshing = false;
     this.busy = true;
     this.message = '';
     this.searchTimer = setTimeout(() => { this.load(1, this.searchText.trim()); }, 300);
   }
 
-  private nextTracks(): void {
-    if ((this.tab === 'tracks' || this.selected) && !this.busy && this.currentPage * 20 < this.total) {
+  private nextPage(): void {
+    if (!this.detailOpen && !this.busy && !this.refreshing &&
+      this.currentPage * LIBRARY_PAGE_SIZE < this.total) {
       this.load(this.currentPage + 1, this.appliedSearch);
     }
   }
 
-  private async load(page: number, search: string): Promise<void> {
+  private async refreshRoot(): Promise<void> {
+    if (this.refreshing || this.detailOpen || this.contentScroller.currentOffset().yOffset > 0) { return; }
+    await this.load(1, this.searchText.trim(), true);
+  }
+
+  private async load(page: number, search: string, refresh: boolean = false): Promise<void> {
     this.cancelSearch();
     const revision = ++this.revision;
     const tab = this.tab;
-    const selected = this.selected;
-    const trackView = tab === 'tracks' || !!selected;
-    const append = trackView && page > 1;
+    const append = page > 1;
     this.busy = true;
+    this.refreshing = refresh;
     this.message = '';
     if (!append) {
+      if (!refresh) { this.contentScroller.scrollEdge(Edge.Top); }
       this.tracks = [];
       this.collections = [];
       this.total = 0;
@@ -69,13 +95,11 @@ export struct SonicoreLibrary {
     }
     this.appliedSearch = search;
     try {
-      const paging = `page=${page}&per_page=${trackView ? 20 : 30}`;
+      const paging = `page=${page}&per_page=${LIBRARY_PAGE_SIZE}`;
       const query = encodeURIComponent(search);
-      if (tab === 'tracks' || selected) {
+      if (tab === 'tracks') {
         const result = await withSonicoreSession<SonicoreTrackPage>(this.serverAddress, (auth: SonicoreSession) =>
-          selected ? SonicoreClient.collectionTracks(this.serverAddress, auth.token,
-            `data/${tab}/${encodeURIComponent(selected.id)}?${paging}`) :
-            SonicoreClient.listTracks(this.serverAddress, auth.token, `data/tracks?${paging}&q=${query}`));
+          SonicoreClient.listTracks(this.serverAddress, auth.token, `data/tracks?${paging}&q=${query}`));
         if (revision !== this.revision) { return; }
         this.tracks = append ? this.tracks.concat(result.items) : result.items;
         this.currentPage = page;
@@ -90,10 +114,12 @@ export struct SonicoreLibrary {
             const matches = await SonicoreClient.request<SonicoreCatalogSearch>(this.serverAddress, auth.token,
               `data/search?q=${query}`);
             const items = (tab === 'albums' ? matches.albums : matches.artists) ?? [];
-             return { items: items.slice((page - 1) * 30, page * 30), total: items.length };
+             return { items: items.slice((page - 1) * LIBRARY_PAGE_SIZE, page * LIBRARY_PAGE_SIZE), total: items.length };
           });
         if (revision !== this.revision) { return; }
-        this.collections = result.items ?? [];
+        const items = result.items ?? [];
+        this.collections = append ? this.collections.concat(items) : items;
+        this.currentPage = page;
         this.total = result.total;
       }
     } catch (error) {
@@ -101,127 +127,209 @@ export struct SonicoreLibrary {
         this.message = error instanceof Error ? error.message : sonicoreString($r('app.string.err_library'));
       }
     } finally {
-      if (revision === this.revision) { this.busy = false; }
+      if (revision === this.revision) {
+        this.busy = false;
+        this.refreshing = false;
+      }
     }
   }
 
   private switchTab(tab: string): void {
+    const popped = this.popDetail();
+    if (popped && tab === this.tab) { return; }
     this.tab = tab;
-    this.selected = undefined;
     this.load(1, this.searchText.trim());
   }
 
-  private tableMode(): boolean { return this.tab === 'albums' ? this.albumTable : this.artistTable; }
+  private openDetail(item: SonicoreCollection): void {
+    if (this.detailStack.size() > 0) { return; }
+    const params: SonicoreMusicDetailParams = { collection: item, collectionType: this.tab };
+    this.detailOpen = true;
+    this.detailStack.pushPath({ name: 'SonicoreMusicDetail', param: params });
+  }
+
+  private handleContentBack(): boolean {
+    return this.detailOpen ? (this.detailSelectionBack?.() ?? false) || this.popDetail() :
+      (this.rootSelectionBack?.() ?? false);
+  }
+
+  private popDetail(): boolean {
+    if (this.detailStack.size() === 0) { return false; }
+    this.detailOpen = false;
+    this.detailStack.pop();
+    return true;
+  }
+
+  private tableMode(): boolean {
+    if (this.tab === 'tracks' || this.detailOpen) { return this.trackTable; }
+    return this.tab === 'albums' ? this.albumTable : this.artistTable;
+  }
 
   private toggleCollectionLayout(): void {
-    if (this.tab === 'albums') { this.albumTable = !this.albumTable; }
+    if (this.tab === 'tracks' || this.detailOpen) { this.trackTable = !this.trackTable; }
+    else if (this.tab === 'albums') { this.albumTable = !this.albumTable; }
     else { this.artistTable = !this.artistTable; }
   }
 
   private collectionMetadata(item: SonicoreCollection): string {
-    if (this.tab === 'albums') { return item.year ? `${item.year}` : ''; }
-    return item.track_count === undefined ? '' : sonicoreString($r('app.string.track_count'), item.track_count);
+    if (this.tab === 'albums') { return item.artist?.name || item.artist?.artist?.name || ''; }
+    return (item.albums ?? []).map((album: SonicoreTrackAlbum): string => album.title ?? '').filter((title: string): boolean =>
+      title.length > 0).join(' / ');
+  }
+
+  @Builder
+  private detailDestination(name: string, param: Object) {
+    if (name === 'SonicoreMusicDetail') {
+      NavDestination() {
+        SonicoreMusicDetail({ params: param as SonicoreMusicDetailParams, serverAddress: this.serverAddress,
+           gridLayout: this.trackTable, onQueue: this.onQueue, scrollTail: this.scrollTail,
+           registerSelectionBack: (handler: (() => boolean) | undefined) => { this.detailSelectionBack = handler; },
+          onPlay: (tracks: SonicoreTrack[], id: string): void => { this.onPlay(tracks, id); } })
+      }.hideTitleBar(true).mode(NavDestinationMode.DIALOG)
+        .systemTransition(NavigationSystemTransitionType.SLIDE_RIGHT)
+        .backgroundColor('#E9F0EC').onBackPressed((): boolean => this.handleContentBack())
+    }
+  }
+
+  @Builder
+  private collectionCard(item: SonicoreCollection) {
+    Button({ type: ButtonType.Normal }) {
+      if (this.tab === 'albums' ? this.albumTable : this.artistTable) {
+        Column({ space: 4 }) {
+          SonicoreArtwork({ serverAddress: this.serverAddress, coverId: item.cover_image_id ?? '', largeCover: true })
+          Text(item.title || item.name || '').fontSize(16).fontColor('#14251F').maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.collectionMetadata(item)).fontSize(13).fontColor('#52665D').maxLines(1).height(20)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      } else {
+       Row({ space: 8 }) {
+          SonicoreArtwork({ serverAddress: this.serverAddress, coverId: item.cover_image_id ?? '',
+            roundCover: this.tab === 'artists' })
+          Column({ space: 4 }) {
+            Text(item.title || item.name || '').fontSize(15).fontColor('#14251F').maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.collectionMetadata(item)) {
+              Text(this.collectionMetadata(item)).fontSize(13).fontColor('#52665D').maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        }.width('100%')
+      }
+    }.width('100%').padding(8).borderRadius(8).backgroundColor('#FFFFFF')
+      .enabled(!this.busy).onClick(() => { this.openDetail(item); })
   }
 
   @Builder
   private searchTab(label: Resource, tab: string) {
     Button({ type: ButtonType.Normal }) {
       Column() {
-        Text(label).height(41).fontSize(15)
+        Text(label).height(26).fontSize(15).margin({ bottom: 3 })
           .fontColor(this.tab === tab ? '#13654C' : '#52665D')
           .fontWeight(this.tab === tab ? FontWeight.Bold : FontWeight.Medium)
-        Row().width('100%').height(3).backgroundColor(this.tab === tab ? '#16845F' : '#DCE8E1')
+        Row().width('100%').height(3).backgroundColor('#16845F')
+          .visibility(this.tab === tab ? Visibility.Visible : Visibility.Hidden)
       }.width('100%').padding({ left: 18, right: 18 })
-    }.layoutWeight(1).height(44).padding(0).borderRadius(0).backgroundColor(Color.Transparent)
+    }.layoutWeight(1).height(32).padding(0).borderRadius(0).backgroundColor(Color.Transparent)
       .accessibilitySelected(this.tab === tab).onClick(() => { this.switchTab(tab); })
   }
 
+  @Builder
+  private refreshIndicator() {
+    Column() {
+      SonicoreListSpinner()
+    }.width('100%').height(48).justifyContent(FlexAlign.Center).hitTestBehavior(HitTestMode.None)
+  }
+
+  @Builder
+  private listStatus() {
+    if (!this.refreshing) {
+      if (this.busy) {
+        Row() {
+          SonicoreListSpinner()
+        }.width('100%').justifyContent(FlexAlign.Center)
+      } else if (this.message || !this.total) {
+        Text(this.message || $r('app.string.no_results'))
+          .fontColor(this.message ? '#A42121' : '#52665D')
+      }
+    }
+  }
+
+  @Builder
+  private rootList() {
+    Column() {
+      Refresh({ refreshing: this.refreshing, builder: this.refreshIndicator }) {
+         if (this.tab === 'tracks') {
+             SonicoreTrackList({ tracks: this.tracks, serverAddress: this.serverAddress,
+                refreshScroll: true, scrollTail: this.scrollTail,
+                listFooter: () => { this.listStatus() },
+               scrollController: this.contentScroller, onListEnd: () => { this.nextPage(); },
+               trackContext: '', gridLayout: this.trackTable, enableTrackMenu: true, onQueue: this.onQueue,
+               registerSelectionBack: (handler: (() => boolean) | undefined) => { this.rootSelectionBack = handler; },
+               onPlay: (id: string) => { this.onPlay(this.tracks, id); } })
+                .height('100%')
+         } else {
+           Scroll(this.contentScroller) {
+          Column({ space: 6 }) {
+            if (this.tab === 'albums' ? this.albumTable : this.artistTable) {
+              GridRow({ columns: 2, gutter: 8 }) {
+                ForEach(this.collections, (item: SonicoreCollection) => {
+                  GridCol() { this.collectionCard(item) }
+                }, (item: SonicoreCollection): string => item.id)
+              }.width('100%')
+            } else {
+              ForEach(this.collections, (item: SonicoreCollection) => {
+                this.collectionCard(item)
+              }, (item: SonicoreCollection): string => item.id)
+            }
+            this.listStatus()
+          }.width('100%').padding({ left: 18, right: 18, bottom: this.scrollTail })
+        }.align(Alignment.Top).width('100%').height('100%').scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.None, { alwaysEnabled: true })
+          .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+          .onReachEnd(() => { this.nextPage(); })
+          }
+      }.width('100%').layoutWeight(1)
+        .pullToRefresh(!this.detailOpen)
+        .onRefreshing(() => { this.refreshRoot(); })
+    }.width('100%').height('100%').alignItems(HorizontalAlign.Start)
+  }
+
   build() {
-    Column({ space: 12 }) {
-      Row() {
+    Column() {
+      Row({ space: 8 }) {
+        Button() {
+          Image($r('app.media.library_menu')).width(24).height(24)
+        }.width(40).height(32).padding(0).backgroundColor(Color.Transparent)
+          .accessibilityText($r('app.string.settings')).onClick(() => { this.onOpenSettings(); })
+          Search({ value: this.searchText, placeholder: this.tab === 'tracks' ? $r('app.string.search_songs') :
+            this.tab === 'albums' ? $r('app.string.search_albums') : $r('app.string.search_artists') })
+            .layoutWeight(1).height(32).textFont({ size: 14 }).placeholderFont({ size: 14 })
+            .onChange((text: string) => { this.scheduleSearch(text); })
+            .onSubmit((text: string) => { this.searchText = text; this.popDetail(); this.load(1, text.trim()); })
+        Button() {
+          Image(this.tableMode() ? $r('app.media.library_table') : $r('app.media.library_list')).width(24).height(24)
+        }.width(40).height(32).padding(0).backgroundColor(Color.Transparent)
+          .accessibilityText(this.tableMode() ? $r('app.string.grid_view') : $r('app.string.list_view'))
+          .onClick(() => { this.toggleCollectionLayout(); })
+       }.width('100%').padding({ left: 18, right: 18 })
+         .onSizeChange((_previous: SizeOptions, current: SizeOptions) => {
+           const measuredHeight = Number(current.height);
+           if (Number.isFinite(measuredHeight) && measuredHeight > 0) {
+             this.searchRowHeight = measuredHeight;
+           }
+         })
+       Row() {
         this.searchTab($r('app.string.songs'), 'tracks')
         this.searchTab($r('app.string.albums'), 'albums')
         this.searchTab($r('app.string.artists'), 'artists')
       }.width('100%').padding({ left: 18, right: 18 })
-      if (this.selected) {
-        Row({ space: 8 }) {
-          Button($r('app.string.back')).onClick(() => { this.selected = undefined; this.load(1, this.appliedSearch); })
-          Text(this.selected.title ?? this.selected.name ?? '').layoutWeight(1).maxLines(1)
-        }.width('100%').padding({ left: 18, right: 18 })
-      } else {
-        Search({ value: this.searchText, placeholder: this.tab === 'tracks' ? $r('app.string.search_songs') :
-          this.tab === 'albums' ? $r('app.string.search_albums') : $r('app.string.search_artists') })
-          .width('calc(100% - 36vp)').height(44)
-          .margin({ left: 18, right: 18 })
-          .onChange((text: string) => { this.scheduleSearch(text); })
-          .onSubmit((text: string) => { this.searchText = text; this.load(1, text.trim()); })
-      }
-      if (this.tab !== 'tracks' && !this.selected) {
-        Row({ space: 8 }) {
-          Text(this.busy ? $r('app.string.loading') : (this.message || (this.total ?
-            $r('app.string.result_count', this.total) : $r('app.string.no_results'))))
-            .layoutWeight(1).fontColor(this.message ? '#A42121' : '#52665D')
-          Button(this.tableMode() ? $r('app.string.list_view') : $r('app.string.table_view')).height(36).fontSize(13)
-            .fontColor('#13654C').backgroundColor('#E5EEE9').onClick(() => { this.toggleCollectionLayout(); })
-        }.width('100%').padding({ left: 18, right: 18 })
-      }
-      Scroll() {
-        if (this.tab === 'tracks' || this.selected) {
-          SonicoreTrackList({ tracks: this.tracks, serverAddress: this.serverAddress,
-             trackContext: this.selected ? this.tab : '', enableTrackMenu: true, onQueue: this.onQueue,
-             onPlay: (id: string) => { this.onPlay(this.tracks, id); } })
-             .padding({ left: 18, right: 18 })
-         } else {
-          Column({ space: 6 }) {
-            if (this.tableMode() && this.collections.length > 0) {
-              Row({ space: 8 }) {
-                Text($r('app.string.name')).layoutWeight(2)
-                if (this.tab === 'albums') { Text($r('app.string.artists')).layoutWeight(1); }
-                Text(this.tab === 'albums' ? $r('app.string.year') : $r('app.string.songs')).width(58).textAlign(TextAlign.End)
-              }.width('100%').padding(10).backgroundColor('#E5EEE9')
-            }
-            ForEach(this.collections, (item: SonicoreCollection) => {
-              Button({ type: ButtonType.Normal }) {
-                Row({ space: 8 }) {
-                  if (!this.tableMode()) {
-                    SonicoreArtwork({ serverAddress: this.serverAddress, coverId: item.cover_image_id ?? '',
-                      roundCover: this.tab === 'artists' })
-                  }
-                  Column({ space: 4 }) {
-                    Text(item.title || item.name || '').fontSize(15).fontColor('#14251F').maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    if (!this.tableMode() && this.tab === 'albums' && item.artist?.name) {
-                      Text(item.artist?.name ?? '').fontSize(13).fontColor('#52665D').maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    }
-                  }.layoutWeight(2).alignItems(HorizontalAlign.Start)
-                  if (this.tableMode() && this.tab === 'albums') {
-                    Text(item.artist?.name || '—').layoutWeight(1).fontSize(13).fontColor('#52665D').maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  }
-                  Text(this.collectionMetadata(item) || (this.tableMode() ? '—' : ''))
-                    .width(58).textAlign(TextAlign.End).fontSize(13).fontColor('#52665D')
-                 }.width('100%')
-              }.width('100%').padding(10).borderRadius(this.tableMode() ? 2 : 8).backgroundColor('#FFFFFF')
-                .enabled(!this.busy).onClick(() => { this.selected = item; this.load(1, this.appliedSearch); })
-            }, (item: SonicoreCollection): string => item.id)
-           }.width('100%').padding({ left: 18, right: 18 })
-        }
-       }.align(Alignment.Top).width('100%').layoutWeight(1).scrollBar(BarState.Auto)
-         .onReachEnd(() => { this.nextTracks(); })
-       if ((this.tab === 'tracks' || this.selected) && (this.busy || this.message || !this.tracks.length)) {
-         Text(this.busy ? $r('app.string.loading') : (this.message || $r('app.string.no_results')))
-           .padding({ left: 18, right: 18 }).fontColor(this.message ? '#A42121' : '#52665D')
-       }
-       if (this.tab !== 'tracks' && !this.selected) {
-        Row({ space: 12 }) {
-        Button($r('app.string.previous_page')).enabled(!this.busy && this.currentPage > 1)
-          .onClick(() => { this.load(this.currentPage - 1, this.appliedSearch); })
-        Text(`${this.currentPage} / ${Math.max(1, Math.ceil(this.total / 30))}`).fontColor('#52665D')
-        Button($r('app.string.next_page')).enabled(!this.busy && this.currentPage * 30 < this.total)
-          .onClick(() => { this.load(this.currentPage + 1, this.appliedSearch); })
-        }.width('100%').justifyContent(FlexAlign.Center)
-       }
-     }.width('100%').height('100%').padding({ top: 18, bottom: 18 }).alignItems(HorizontalAlign.Start)
+       Navigation(this.detailStack) {
+         this.rootList()
+       }.mode(NavigationMode.Stack).hideTitleBar(true).hideToolBar(true)
+         .navDestination(this.detailDestination).width('100%').layoutWeight(1)
+       }.width('100%').height('100%')
+          .padding({ top: Math.max(0, 10 - Math.max(0, this.searchRowHeight - 32) / 2) })
+         .alignItems(HorizontalAlign.Start)
   }
 }

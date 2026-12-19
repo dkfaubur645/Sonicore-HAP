@@ -38,11 +38,15 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    AppStorage.setOrCreate('sonicoreRealtimeForeground', true);
+    AppStorage.setOrCreate('sonicorePlaybackWake', (AppStorage.get<number>('sonicorePlaybackWake') ?? 0) + 1);
     // Ability has brought to foreground
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onForeground');
   }
 
   onBackground(): void {
+    AppStorage.setOrCreate('sonicoreRealtimeForeground', false);
+    AppStorage.setOrCreate('sonicorePlaybackWake', (AppStorage.get<number>('sonicorePlaybackWake') ?? 0) + 1);
     // Ability has back to background
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onBackground');
   }
